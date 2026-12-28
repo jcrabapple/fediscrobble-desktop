@@ -1,0 +1,47 @@
+name: Build macOS Universal Release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/macos-build.yml'
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    permissions:
+      contents: write
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Install dependencies & generate icons
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm icons
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build macOS Universal bundle
+        env:
+          CI: true
+        run: pnpm tauri build --target universal-apple-darwin
+
+      - name: Upload macOS artifacts to v0.1.1 release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ls -la src-tauri/target/universal-apple-darwin/release/bundle/dmg/
+          gh release upload v0.1.1 src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg --clobber
