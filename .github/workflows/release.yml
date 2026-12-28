@@ -15,7 +15,7 @@ jobs:
       matrix:
         include:
           - platform: macos-26-intel
-            args: '--target universal-apple-darwin'
+            args: '--target universal-apple-darwin --config src-tauri/tauri.macos.conf.json'
           - platform: ubuntu-22.04
             args: ''
           - platform: windows-latest
@@ -42,6 +42,23 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - name: Build macOS MediaRemote adapter
+        if: startsWith(matrix.platform, 'macos')
+        run: |
+          git clone --depth 1 --branch v0.9.1 https://github.com/ungive/mediaremote-adapter.git /tmp/mediaremote-adapter
+          cmake -S /tmp/mediaremote-adapter -B /tmp/mediaremote-adapter/build
+          cmake --build /tmp/mediaremote-adapter/build --target MediaRemoteAdapter
+          mkdir -p src-tauri/resources/mediaremote/MediaRemoteAdapter.framework
+          cp /tmp/mediaremote-adapter/bin/mediaremote-adapter.pl src-tauri/resources/mediaremote/mediaremote-adapter.pl
+          cp /tmp/mediaremote-adapter/LICENSE src-tauri/resources/mediaremote/LICENSE
+          cp /tmp/mediaremote-adapter/build/MediaRemoteAdapter.framework/Versions/A/MediaRemoteAdapter \
+             src-tauri/resources/mediaremote/MediaRemoteAdapter.framework/MediaRemoteAdapter
+          chmod +x src-tauri/resources/mediaremote/mediaremote-adapter.pl
+          codesign --force --sign - src-tauri/resources/mediaremote/MediaRemoteAdapter.framework/MediaRemoteAdapter
+          lipo -info src-tauri/resources/mediaremote/MediaRemoteAdapter.framework/MediaRemoteAdapter
+          /usr/bin/perl src-tauri/resources/mediaremote/mediaremote-adapter.pl \
+             src-tauri/resources/mediaremote/MediaRemoteAdapter.framework get --now --no-artwork
 
       - name: Install dependencies & generate icons
         run: |

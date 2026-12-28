@@ -1,6 +1,6 @@
 [package]
 name = "fediscrobble-desktop"
-version = "0.1.1"
+version = "0.1.2"
 description = "Cross-platform FediScrobble desktop scrobbler for macOS, Linux, and Windows"
 authors = ["Jason Crabtree"]
 edition = "2021"

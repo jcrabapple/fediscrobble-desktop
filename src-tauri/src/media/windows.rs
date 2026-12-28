@@ -7,6 +7,9 @@ use windows::Media::Control::{
 fn friendly_windows_name(aumid: &str) -> (String, String) {
     let clean = aumid.trim();
     let lower = clean.to_lowercase();
+    if lower.contains("deezer") {
+        return ("deezer".to_string(), "Deezer".to_string());
+    }
     if lower.contains("spotify") {
         return ("spotify".to_string(), "Spotify".to_string());
     }
@@ -16,11 +19,26 @@ fn friendly_windows_name(aumid: &str) -> (String, String) {
     if lower.contains("tidal") {
         return ("tidal".to_string(), "Tidal".to_string());
     }
+    if lower.contains("qobuz") {
+        return ("qobuz".to_string(), "Qobuz".to_string());
+    }
+    if lower.contains("cider") {
+        return ("cider".to_string(), "Cider".to_string());
+    }
+    if lower.contains("plexamp") {
+        return ("plexamp".to_string(), "Plexamp".to_string());
+    }
+    if lower.contains("vlc") {
+        return ("vlc".to_string(), "VLC".to_string());
+    }
     if lower.contains("musicbee") {
         return ("musicbee".to_string(), "MusicBee".to_string());
     }
     if lower.contains("foobar2000") {
         return ("foobar2000".to_string(), "foobar2000".to_string());
+    }
+    if lower.contains("brave") {
+        return ("brave".to_string(), "Brave".to_string());
     }
     if lower.contains("chrome") {
         return ("chrome".to_string(), "Google Chrome".to_string());
@@ -96,15 +114,20 @@ fn poll_smtc_sync() -> Vec<TrackSnapshot> {
             .filter(|s| !s.trim().is_empty());
 
         let timeline = session.GetTimelineProperties().ok();
+        let start_ticks = timeline
+            .as_ref()
+            .and_then(|t| t.StartTime().ok())
+            .map(|ts| ts.Duration)
+            .unwrap_or(0);
         let duration_sec = timeline
             .as_ref()
             .and_then(|t| t.EndTime().ok())
-            .map(|ts| (ts.Duration as f64) / 10_000_000.0)
+            .map(|ts| ((ts.Duration - start_ticks) as f64) / 10_000_000.0)
             .filter(|&d| d > 0.0);
         let position_sec = timeline
             .as_ref()
             .and_then(|t| t.Position().ok())
-            .map(|ts| (ts.Duration as f64) / 10_000_000.0)
+            .map(|ts| ((ts.Duration - start_ticks) as f64) / 10_000_000.0)
             .filter(|&p| p >= 0.0);
 
         let aumid = session

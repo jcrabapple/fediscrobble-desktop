@@ -1,5 +1,9 @@
+use crate::media::mediaremote_parse::parse_mediaremote_json;
 use crate::models::TrackSnapshot;
 use serde::Deserialize;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::process::Command;
 
 const MACOS_JXA_SCRIPT: &str = r#"
@@ -101,13 +105,53 @@ struct MacTrackRaw {
     player_name: String,
 }
 
-pub async fn poll_macos() -> Vec<TrackSnapshot> {
-    let output = Command::new("osascript")
-        .args(["-l", "JavaScript", "-e", MACOS_JXA_SCRIPT])
-        .output()
-        .await;
+fn find_mediaremote_paths(resource_dir: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
+    let dir = resource_dir?;
+    let candidates = [
+        (
+            dir.join("mediaremote/mediaremote-adapter.pl"),
+            dir.join("mediaremote/MediaRemoteAdapter.framework"),
+        ),
+        (
+            dir.join("resources/mediaremote/mediaremote-adapter.pl"),
+            dir.join("resources/mediaremote/MediaRemoteAdapter.framework"),
+        ),
+    ];
 
-    let Ok(out) = output else {
+    for (script, framework) in candidates {
+        if script.is_file() && framework.is_dir() {
+            return Some((script, framework));
+        }
+    }
+    None
+}
+
+async fn poll_mediaremote(resource_dir: Option<&Path>) -> Option<TrackSnapshot> {
+    let (script, framework) = find_mediaremote_paths(resource_dir)?;
+    let fut = Command::new("/usr/bin/perl")
+        .arg(&script)
+        .arg(&framework)
+        .args(["get", "--now", "--no-artwork"])
+        .output();
+
+    let out = tokio::time::timeout(Duration::from_millis(2500), fut)
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_mediaremote_json(&stdout)
+}
+
+async fn poll_jxa() -> Vec<TrackSnapshot> {
+    let fut = Command::new("osascript")
+        .args(["-l", "JavaScript", "-e", MACOS_JXA_SCRIPT])
+        .output();
+
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_millis(2500), fut).await else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -133,4 +177,25 @@ pub async fn poll_macos() -> Vec<TrackSnapshot> {
             player_name: item.player_name,
         })
         .collect()
+}
+
+pub async fn poll_macos(resource_dir: Option<&Path>) -> Vec<TrackSnapshot> {
+    let (mr_snap, jxa_snaps) = tokio::join!(poll_mediaremote(resource_dir), poll_jxa());
+
+    let mut out = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    if let Some(snap) = mr_snap {
+        seen_ids.insert(snap.player_id.clone());
+        out.push(snap);
+    }
+
+    for snap in jxa_snaps {
+        if !seen_ids.contains(&snap.player_id) {
+            seen_ids.insert(snap.player_id.clone());
+            out.push(snap);
+        }
+    }
+
+    out
 }

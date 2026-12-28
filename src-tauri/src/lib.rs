@@ -18,16 +18,21 @@ use crate::scrobbler::apply_snapshot;
 use crate::storage::{load_persisted, save_persisted};
 use chrono::Utc;
 use reqwest::Client;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+#[cfg(not(target_os = "macos"))]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::Mutex;
 
 const MAX_RECENT: usize = 25;
 const MAX_QUEUE: usize = 500;
+static ALLOW_EXIT: AtomicBool = AtomicBool::new(false);
 
 struct RuntimeState {
     persisted: PersistedData,
@@ -127,13 +132,13 @@ async fn flush_queue_internal(ctx: &AppContext, force: bool) {
     }
 }
 
-async fn run_poll_tick(app: &AppHandle, ctx: &AppContext) {
+async fn run_poll_tick(app: &AppHandle, ctx: &AppContext, resource_dir: Option<&PathBuf>) {
     let disabled_players = {
         let guard = ctx.state.lock().await;
         guard.persisted.config.disabled_players.clone()
     };
 
-    let poll = poll_media_players(&disabled_players).await;
+    let poll = poll_media_players(&disabled_players, resource_dir.map(|p| p.as_path())).await;
     let now_ms = Utc::now().timestamp_millis();
 
     let (send_np, scrobble_item, server_url, token, active_art, active_loved) = {
@@ -273,6 +278,7 @@ async fn sign_in_with_token(
     }
     flush_queue_internal(&ctx, true).await;
     emit_state(&app, &ctx).await;
+    show_main_window(&app);
     Ok(ctx.snapshot().await)
 }
 
@@ -300,6 +306,7 @@ async fn sign_in_with_browser(
     }
     flush_queue_internal(&ctx, true).await;
     emit_state(&app, &ctx).await;
+    show_main_window(&app);
     Ok(ctx.snapshot().await)
 }
 
@@ -415,6 +422,7 @@ async fn flush_queue(
 ) -> Result<AppStateSnapshot, String> {
     flush_queue_internal(&ctx, true).await;
     emit_state(&app, &ctx).await;
+    show_main_window(&app);
     Ok(ctx.snapshot().await)
 }
 
@@ -430,6 +438,9 @@ async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
 }
 
 fn show_main_window(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
@@ -437,12 +448,20 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+fn hide_main_window_to_tray(window: &tauri::Window) {
+    let _ = window.hide();
+    #[cfg(target_os = "macos")]
+    let _ = window
+        .app_handle()
+        .set_activation_policy(tauri::ActivationPolicy::Accessory);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let ctx = Arc::new(AppContext::new());
     let bg_ctx = Arc::clone(&ctx);
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(ctx)
         .invoke_handler(tauri::generate_handler![
@@ -459,8 +478,8 @@ pub fn run() {
         ])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                let _ = window.hide();
                 api.prevent_close();
+                hide_main_window_to_tray(window);
             }
         })
         .setup(move |app| {
@@ -470,9 +489,10 @@ pub fn run() {
             let menu = Menu::with_items(app, &[&show_item, &pause_item, &quit_item])?;
 
             let tray_ctx = Arc::clone(&bg_ctx);
-            let mut tray_builder = TrayIconBuilder::new()
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
                 .menu(&menu)
                 .tooltip("FediScrobble Desktop")
+                .show_menu_on_left_click(cfg!(target_os = "macos"))
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => show_main_window(app),
                     "toggle_pause" => {
@@ -487,10 +507,16 @@ pub fn run() {
                             emit_state(&app_handle, &ctx_clone).await;
                         });
                     }
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        ALLOW_EXIT.store(true, Ordering::SeqCst);
+                        app.exit(0);
+                    }
                     _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
+                });
+
+            #[cfg(not(target_os = "macos"))]
+            {
+                tray_builder = tray_builder.on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
@@ -500,11 +526,15 @@ pub fn run() {
                         show_main_window(tray.app_handle());
                     }
                 });
+            }
 
             if let Some(icon) = app.default_window_icon() {
                 tray_builder = tray_builder.icon(icon.clone());
             }
-            let _ = tray_builder.build(app);
+            let tray = tray_builder.build(app)?;
+            app.manage(tray);
+
+            let resource_dir = app.path().resource_dir().ok();
 
             // Background media polling (2s) + offline queue retry (60s)
             let poller_handle = app.handle().clone();
@@ -512,7 +542,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let mut tick_count: u64 = 0;
                 loop {
-                    run_poll_tick(&poller_handle, &poller_ctx).await;
+                    run_poll_tick(&poller_handle, &poller_ctx, resource_dir.as_ref()).await;
                     tick_count = tick_count.wrapping_add(1);
                     if tick_count % 30 == 0 {
                         flush_queue_internal(&poller_ctx, false).await;
@@ -524,6 +554,25 @@ pub fn run() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running FediScrobble Desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building FediScrobble Desktop");
+
+    app.run(|app_handle, event| {
+        let _ = app_handle;
+        match event {
+            RunEvent::ExitRequested { api, .. } => {
+                if !ALLOW_EXIT.load(Ordering::SeqCst) {
+                    api.prevent_exit();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } => {
+                show_main_window(app_handle);
+            }
+            _ => {}
+        }
+    });
 }
