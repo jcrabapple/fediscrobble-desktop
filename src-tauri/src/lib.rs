@@ -438,9 +438,6 @@ async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
 }
 
 fn show_main_window(app: &AppHandle) {
-    #[cfg(target_os = "macos")]
-    let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
-
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
@@ -450,10 +447,6 @@ fn show_main_window(app: &AppHandle) {
 
 fn hide_main_window_to_tray(window: &tauri::Window) {
     let _ = window.hide();
-    #[cfg(target_os = "macos")]
-    let _ = window
-        .app_handle()
-        .set_activation_policy(tauri::ActivationPolicy::Accessory);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -461,7 +454,8 @@ pub fn run() {
     let ctx = Arc::new(AppContext::new());
     let bg_ctx = Arc::clone(&ctx);
 
-    let app = tauri::Builder::default()
+    #[allow(unused_mut)]
+    let mut app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(ctx)
         .invoke_handler(tauri::generate_handler![
@@ -556,6 +550,12 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building FediScrobble Desktop");
+
+    // Run as a true macOS menu-bar utility (matches LSUIElement=true in Info.plist)
+    // before NSApplication finishes launching so it never registers as a Dock app
+    // or gets auto-quit by macOS "quit on last window close" utilities.
+    #[cfg(target_os = "macos")]
+    app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
     app.run(|app_handle, event| {
         let _ = app_handle;
