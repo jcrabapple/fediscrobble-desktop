@@ -6,13 +6,14 @@ mod scrobbler;
 mod storage;
 
 use crate::api::{
-    build_http_client, normalize_server_url, submit_love, submit_now_playing,
+    build_http_client, normalize_server_url, share_spin, submit_love, submit_now_playing,
     submit_scrobble_batch, validate_token,
 };
 use crate::auth::{complete_loopback_pkce, prepare_loopback_pkce};
 use crate::media::poll_media_players;
 use crate::models::{
-    ActiveSession, AppStateSnapshot, DetectedPlayer, PersistedData, QueuedScrobble, RecentScrobble,
+    ActiveSession, AppStateSnapshot, DetectedPlayer, PersistedData, QueuedScrobble,
+    RecentScrobble, ShareSpinResult,
 };
 use crate::scrobbler::apply_snapshot;
 use crate::storage::{load_persisted, save_persisted};
@@ -23,15 +24,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
+use tauri::tray::TrayIconBuilder;
 #[cfg(not(target_os = "macos"))]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
-use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::Mutex;
 
 const MAX_RECENT: usize = 25;
 const MAX_QUEUE: usize = 500;
+const AUTH_EXPIRED_MESSAGE: &str =
+    "Session expired or token revoked. Sign in again to sync queued scrobbles.";
 static ALLOW_EXIT: AtomicBool = AtomicBool::new(false);
 
 struct RuntimeState {
@@ -39,6 +42,7 @@ struct RuntimeState {
     active_session: Option<ActiveSession>,
     detected_players: Vec<DetectedPlayer>,
     last_sync_error: Option<String>,
+    auth_expired: bool,
 }
 
 struct AppContext {
@@ -55,6 +59,7 @@ impl AppContext {
                 active_session: None,
                 detected_players: Vec::new(),
                 last_sync_error: None,
+                auth_expired: false,
             }),
         }
     }
@@ -67,6 +72,8 @@ impl AppContext {
             server_url: cfg.server_url.clone(),
             username: cfg.username.clone(),
             paused: cfg.paused,
+            private_mode: cfg.private_mode,
+            auth_expired: guard.auth_expired,
             platform: std::env::consts::OS.to_string(),
             active_session: guard.active_session.clone(),
             detected_players: guard.detected_players.clone(),
@@ -89,6 +96,9 @@ async fn flush_queue_internal(ctx: &AppContext, force: bool) {
         if cfg.token.is_empty() || guard.persisted.queue.is_empty() {
             return;
         }
+        if guard.auth_expired && !force {
+            return;
+        }
         let now_ms = Utc::now().timestamp_millis();
         let due: Vec<QueuedScrobble> = guard
             .persisted
@@ -108,14 +118,21 @@ async fn flush_queue_internal(ctx: &AppContext, force: bool) {
     let now_ms = Utc::now().timestamp_millis();
     let mut guard = ctx.state.lock().await;
     match res {
-        Ok(()) => {
+        Ok(_) => {
             let sent_ids: std::collections::HashSet<String> =
                 batch.into_iter().map(|b| b.id).collect();
             guard.persisted.queue.retain(|q| !sent_ids.contains(&q.id));
+            guard.auth_expired = false;
             guard.last_sync_error = None;
             save_persisted(&guard.persisted);
         }
+        Err(err) if err.is_unauthorized() => {
+            guard.auth_expired = true;
+            guard.last_sync_error = Some(AUTH_EXPIRED_MESSAGE.to_string());
+            save_persisted(&guard.persisted);
+        }
         Err(err) => {
+            let msg = err.message().to_string();
             let batch_ids: std::collections::HashSet<String> =
                 batch.into_iter().map(|b| b.id).collect();
             for item in &mut guard.persisted.queue {
@@ -123,10 +140,10 @@ async fn flush_queue_internal(ctx: &AppContext, force: bool) {
                     item.attempts = item.attempts.saturating_add(1);
                     let backoff = (30_000i64 * (1i64 << item.attempts.min(6))).min(30 * 60_000);
                     item.next_retry_at_ms = now_ms + backoff;
-                    item.last_error = Some(err.clone());
+                    item.last_error = Some(msg.clone());
                 }
             }
-            guard.last_sync_error = Some(err);
+            guard.last_sync_error = Some(msg);
             save_persisted(&guard.persisted);
         }
     }
@@ -141,7 +158,7 @@ async fn run_poll_tick(app: &AppHandle, ctx: &AppContext, resource_dir: Option<&
     let poll = poll_media_players(&disabled_players, resource_dir.map(|p| p.as_path())).await;
     let now_ms = Utc::now().timestamp_millis();
 
-    let (send_np, scrobble_item, server_url, token, active_art, active_loved) = {
+    let (send_np, scrobble_item, server_url, token, active_art, active_loved, visibility, auth_expired) = {
         let mut guard = ctx.state.lock().await;
         guard.detected_players = poll.players;
         let cfg = guard.persisted.config.clone();
@@ -149,8 +166,9 @@ async fn run_poll_tick(app: &AppHandle, ctx: &AppContext, resource_dir: Option<&
         let transition = apply_snapshot(prev, poll.active.as_ref(), now_ms, &cfg);
         guard.active_session = transition.session.clone();
 
+        let vis = cfg.private_mode.then(|| "followers".to_string());
         let can_send = !cfg.token.is_empty() && !cfg.paused;
-        let np_target = if can_send && transition.send_now_playing {
+        let np_target = if can_send && !guard.auth_expired && transition.send_now_playing {
             transition.session.clone().filter(|s| !s.skipped)
         } else {
             None
@@ -165,6 +183,8 @@ async fn run_poll_tick(app: &AppHandle, ctx: &AppContext, resource_dir: Option<&
                     track: s.track.clone(),
                     artist: s.artist.clone(),
                     album: s.album.clone(),
+                    album_artist: s.album_artist.clone(),
+                    visibility: vis.clone(),
                     duration_sec: s.duration_sec,
                     listened_at_sec: s.started_at_ms / 1000,
                     player_name: s.player_name.clone(),
@@ -193,6 +213,8 @@ async fn run_poll_tick(app: &AppHandle, ctx: &AppContext, resource_dir: Option<&
             cfg.token,
             art,
             loved,
+            vis,
+            guard.auth_expired,
         )
     };
 
@@ -204,49 +226,104 @@ async fn run_poll_tick(app: &AppHandle, ctx: &AppContext, resource_dir: Option<&
             &np.artist,
             &np.track,
             np.album.as_deref(),
+            np.album_artist.as_deref(),
             np.duration_sec,
+            visibility.as_deref(),
             &np.player_name,
         )
         .await;
         let mut guard = ctx.state.lock().await;
-        guard.last_sync_error = res.err();
+        match res {
+            Ok(msid) => {
+                guard.last_sync_error = None;
+                if let Some(m) = msid {
+                    if let Some(session) = guard.active_session.as_mut() {
+                        if session.key == np.key {
+                            session.recording_msid = Some(m);
+                        }
+                    }
+                }
+            }
+            Err(err) if err.is_unauthorized() => {
+                guard.auth_expired = true;
+                guard.last_sync_error = Some(AUTH_EXPIRED_MESSAGE.to_string());
+            }
+            Err(err) => {
+                guard.last_sync_error = Some(err.message().to_string());
+            }
+        }
     }
 
     if let Some(item) = scrobble_item {
-        let res = submit_scrobble_batch(&ctx.http, &server_url, &token, &[item.clone()]).await;
-        let mut guard = ctx.state.lock().await;
-        match res {
-            Ok(()) => {
-                guard.last_sync_error = None;
-                guard.persisted.recent.retain(|r| r.id != item.id);
-                guard.persisted.recent.insert(
-                    0,
-                    RecentScrobble {
-                        id: item.id,
-                        track: item.track,
-                        artist: item.artist,
-                        album: item.album,
-                        artwork_url: active_art,
-                        listened_at_sec: item.listened_at_sec,
-                        player_name: item.player_name,
-                        loved: active_loved,
-                    },
-                );
-                guard.persisted.recent.truncate(MAX_RECENT);
-                save_persisted(&guard.persisted);
+        if auth_expired {
+            let mut guard = ctx.state.lock().await;
+            let mut queued = item;
+            queued.last_error = Some(AUTH_EXPIRED_MESSAGE.to_string());
+            guard.persisted.queue.push(queued);
+            if guard.persisted.queue.len() > MAX_QUEUE {
+                let excess = guard.persisted.queue.len() - MAX_QUEUE;
+                guard.persisted.queue.drain(0..excess);
             }
-            Err(err) => {
-                let mut queued = item;
-                queued.attempts = 1;
-                queued.next_retry_at_ms = now_ms + 60_000;
-                queued.last_error = Some(err.clone());
-                guard.persisted.queue.push(queued);
-                if guard.persisted.queue.len() > MAX_QUEUE {
-                    let excess = guard.persisted.queue.len() - MAX_QUEUE;
-                    guard.persisted.queue.drain(0..excess);
+            guard.last_sync_error = Some(AUTH_EXPIRED_MESSAGE.to_string());
+            save_persisted(&guard.persisted);
+        } else {
+            let expected_key = item.id.split("::").take(2).collect::<Vec<_>>().join("::");
+            let res = submit_scrobble_batch(&ctx.http, &server_url, &token, &[item.clone()]).await;
+            let mut guard = ctx.state.lock().await;
+            match res {
+                Ok(msid) => {
+                    guard.last_sync_error = None;
+                    if let Some(m) = msid {
+                        if let Some(session) = guard.active_session.as_mut() {
+                            if session.key == expected_key {
+                                session.scrobble_id = Some(m.clone());
+                                session.recording_msid = Some(m);
+                            }
+                        }
+                    }
+                    guard.persisted.recent.retain(|r| r.id != item.id);
+                    guard.persisted.recent.insert(
+                        0,
+                        RecentScrobble {
+                            id: item.id,
+                            track: item.track,
+                            artist: item.artist,
+                            album: item.album,
+                            artwork_url: active_art,
+                            listened_at_sec: item.listened_at_sec,
+                            player_name: item.player_name,
+                            loved: active_loved,
+                        },
+                    );
+                    guard.persisted.recent.truncate(MAX_RECENT);
+                    save_persisted(&guard.persisted);
                 }
-                guard.last_sync_error = Some(err);
-                save_persisted(&guard.persisted);
+                Err(err) if err.is_unauthorized() => {
+                    let mut queued = item;
+                    queued.last_error = Some(AUTH_EXPIRED_MESSAGE.to_string());
+                    guard.persisted.queue.push(queued);
+                    if guard.persisted.queue.len() > MAX_QUEUE {
+                        let excess = guard.persisted.queue.len() - MAX_QUEUE;
+                        guard.persisted.queue.drain(0..excess);
+                    }
+                    guard.auth_expired = true;
+                    guard.last_sync_error = Some(AUTH_EXPIRED_MESSAGE.to_string());
+                    save_persisted(&guard.persisted);
+                }
+                Err(err) => {
+                    let msg = err.message().to_string();
+                    let mut queued = item;
+                    queued.attempts = 1;
+                    queued.next_retry_at_ms = now_ms + 60_000;
+                    queued.last_error = Some(msg.clone());
+                    guard.persisted.queue.push(queued);
+                    if guard.persisted.queue.len() > MAX_QUEUE {
+                        let excess = guard.persisted.queue.len() - MAX_QUEUE;
+                        guard.persisted.queue.drain(0..excess);
+                    }
+                    guard.last_sync_error = Some(msg);
+                    save_persisted(&guard.persisted);
+                }
             }
         }
     }
@@ -273,6 +350,7 @@ async fn sign_in_with_token(
         guard.persisted.config.server_url = normalized;
         guard.persisted.config.token = token.trim().to_string();
         guard.persisted.config.username = username;
+        guard.auth_expired = false;
         guard.last_sync_error = None;
         save_persisted(&guard.persisted);
     }
@@ -301,6 +379,7 @@ async fn sign_in_with_browser(
         guard.persisted.config.server_url = normalized_server;
         guard.persisted.config.token = token;
         guard.persisted.config.username = username;
+        guard.auth_expired = false;
         guard.last_sync_error = None;
         save_persisted(&guard.persisted);
     }
@@ -319,6 +398,7 @@ async fn disconnect(
         let mut guard = ctx.state.lock().await;
         guard.persisted.config.token.clear();
         guard.persisted.config.username.clear();
+        guard.auth_expired = false;
         guard.last_sync_error = None;
         save_persisted(&guard.persisted);
     }
@@ -335,6 +415,21 @@ async fn set_paused(
     {
         let mut guard = ctx.state.lock().await;
         guard.persisted.config.paused = paused;
+        save_persisted(&guard.persisted);
+    }
+    emit_state(&app, &ctx).await;
+    Ok(ctx.snapshot().await)
+}
+
+#[tauri::command]
+async fn set_private_mode(
+    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
+    private_mode: bool,
+) -> Result<AppStateSnapshot, String> {
+    {
+        let mut guard = ctx.state.lock().await;
+        guard.persisted.config.private_mode = private_mode;
         save_persisted(&guard.persisted);
     }
     emit_state(&app, &ctx).await;
@@ -361,7 +456,7 @@ async fn love_current(
     app: AppHandle,
     ctx: State<'_, Arc<AppContext>>,
 ) -> Result<AppStateSnapshot, String> {
-    let (server_url, token, artist, track, next_loved) = {
+    let (server_url, token, msid, artist, track, album, duration_sec, visibility, next_loved) = {
         let guard = ctx.state.lock().await;
         let cfg = &guard.persisted.config;
         let session = guard
@@ -374,13 +469,44 @@ async fn love_current(
         (
             cfg.server_url.clone(),
             cfg.token.clone(),
+            session
+                .recording_msid
+                .clone()
+                .or_else(|| session.scrobble_id.clone()),
             session.artist.clone(),
             session.track.clone(),
+            session.album.clone(),
+            session.duration_sec,
+            cfg.private_mode.then(|| "followers".to_string()),
             !session.loved,
         )
     };
 
-    submit_love(&ctx.http, &server_url, &token, &artist, &track, next_loved).await?;
+    if let Err(err) = submit_love(
+        &ctx.http,
+        &server_url,
+        &token,
+        msid.as_deref(),
+        &artist,
+        &track,
+        album.as_deref(),
+        duration_sec,
+        visibility.as_deref(),
+        next_loved,
+    )
+    .await
+    {
+        if err.is_unauthorized() {
+            let mut guard = ctx.state.lock().await;
+            guard.auth_expired = true;
+            guard.last_sync_error = Some(AUTH_EXPIRED_MESSAGE.to_string());
+            drop(guard);
+            emit_state(&app, &ctx).await;
+            return Err(AUTH_EXPIRED_MESSAGE.to_string());
+        }
+        return Err(err.message().to_string());
+    }
+
     {
         let mut guard = ctx.state.lock().await;
         if let Some(session) = guard.active_session.as_mut() {
@@ -389,6 +515,56 @@ async fn love_current(
     }
     emit_state(&app, &ctx).await;
     Ok(ctx.snapshot().await)
+}
+
+#[tauri::command]
+async fn share_current_spin(
+    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
+    comment: Option<String>,
+    post_to_mastodon: bool,
+    mastodon_mode: String,
+) -> Result<ShareSpinResult, String> {
+    let (server_url, token, scrobble_id) = {
+        let guard = ctx.state.lock().await;
+        let cfg = &guard.persisted.config;
+        let session = guard
+            .active_session
+            .as_ref()
+            .ok_or_else(|| "No active track to share.".to_string())?;
+        if cfg.token.is_empty() {
+            return Err("Not signed in.".to_string());
+        }
+        let sid = if session.scrobbled {
+            session.scrobble_id.clone()
+        } else {
+            None
+        };
+        (cfg.server_url.clone(), cfg.token.clone(), sid)
+    };
+
+    match share_spin(
+        &ctx.http,
+        &server_url,
+        &token,
+        scrobble_id.as_deref(),
+        comment.as_deref(),
+        post_to_mastodon,
+        &mastodon_mode,
+    )
+    .await
+    {
+        Ok(res) => Ok(res),
+        Err(err) if err.is_unauthorized() => {
+            let mut guard = ctx.state.lock().await;
+            guard.auth_expired = true;
+            guard.last_sync_error = Some(AUTH_EXPIRED_MESSAGE.to_string());
+            drop(guard);
+            emit_state(&app, &ctx).await;
+            Err(AUTH_EXPIRED_MESSAGE.to_string())
+        }
+        Err(err) => Err(err.message().to_string()),
+    }
 }
 
 #[tauri::command]
@@ -464,8 +640,10 @@ pub fn run() {
             sign_in_with_browser,
             disconnect,
             set_paused,
+            set_private_mode,
             skip_current,
             love_current,
+            share_current_spin,
             toggle_player,
             flush_queue,
             open_external_url,
@@ -477,10 +655,19 @@ pub fn run() {
             }
         })
         .setup(move |app| {
-            let show_item = MenuItem::with_id(app, "show", "Open FediScrobble", true, None::<&str>)?;
-            let pause_item = MenuItem::with_id(app, "toggle_pause", "Pause / Resume", true, None::<&str>)?;
+            let show_item =
+                MenuItem::with_id(app, "show", "Open FediScrobble", true, None::<&str>)?;
+            let pause_item =
+                MenuItem::with_id(app, "toggle_pause", "Pause / Resume", true, None::<&str>)?;
+            let private_item = MenuItem::with_id(
+                app,
+                "toggle_private",
+                "Toggle Private Mode",
+                true,
+                None::<&str>,
+            )?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &pause_item, &quit_item])?;
+            let menu = Menu::with_items(app, &[&show_item, &pause_item, &private_item, &quit_item])?;
 
             let tray_ctx = Arc::clone(&bg_ctx);
             let mut tray_builder = TrayIconBuilder::with_id("main-tray")
@@ -496,6 +683,19 @@ pub fn run() {
                             {
                                 let mut guard = ctx_clone.state.lock().await;
                                 guard.persisted.config.paused = !guard.persisted.config.paused;
+                                save_persisted(&guard.persisted);
+                            }
+                            emit_state(&app_handle, &ctx_clone).await;
+                        });
+                    }
+                    "toggle_private" => {
+                        let app_handle = app.clone();
+                        let ctx_clone = Arc::clone(&tray_ctx);
+                        tauri::async_runtime::spawn(async move {
+                            {
+                                let mut guard = ctx_clone.state.lock().await;
+                                guard.persisted.config.private_mode =
+                                    !guard.persisted.config.private_mode;
                                 save_persisted(&guard.persisted);
                             }
                             emit_state(&app_handle, &ctx_clone).await;

@@ -7,6 +7,8 @@ pub struct TrackSnapshot {
     pub track: String,
     pub artist: String,
     pub album: Option<String>,
+    #[serde(default)]
+    pub album_artist: Option<String>,
     pub duration_sec: Option<f64>,
     pub position_sec: Option<f64>,
     pub artwork_url: Option<String>,
@@ -31,7 +33,11 @@ pub struct ActiveSession {
     pub track: String,
     pub artist: String,
     pub album: Option<String>,
+    #[serde(default)]
+    pub album_artist: Option<String>,
     pub duration_sec: Option<f64>,
+    #[serde(default)]
+    pub last_position_sec: Option<f64>,
     pub artwork_url: Option<String>,
     pub player_id: String,
     pub player_name: String,
@@ -44,6 +50,10 @@ pub struct ActiveSession {
     pub skipped: bool,
     pub loved: bool,
     pub now_playing_sent: bool,
+    #[serde(default)]
+    pub recording_msid: Option<String>,
+    #[serde(default)]
+    pub scrobble_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +63,10 @@ pub struct QueuedScrobble {
     pub track: String,
     pub artist: String,
     pub album: Option<String>,
+    #[serde(default)]
+    pub album_artist: Option<String>,
+    #[serde(default)]
+    pub visibility: Option<String>,
     pub duration_sec: Option<f64>,
     pub listened_at_sec: i64,
     pub player_name: String,
@@ -81,6 +95,8 @@ pub struct AppConfig {
     pub token: String,
     pub username: String,
     pub paused: bool,
+    #[serde(default)]
+    pub private_mode: bool,
     pub scrobble_percent: u32,
     pub min_duration_sec: u32,
     #[serde(default)]
@@ -94,6 +110,7 @@ impl Default for AppConfig {
             token: String::new(),
             username: String::new(),
             paused: false,
+            private_mode: false,
             scrobble_percent: 50,
             min_duration_sec: 30,
             disabled_players: HashMap::new(),
@@ -118,10 +135,22 @@ pub struct AppStateSnapshot {
     pub server_url: String,
     pub username: String,
     pub paused: bool,
+    pub private_mode: bool,
+    pub auth_expired: bool,
     pub platform: String,
     pub active_session: Option<ActiveSession>,
     pub detected_players: Vec<DetectedPlayer>,
     pub queue_count: usize,
     pub recent_scrobbles: Vec<RecentScrobble>,
     pub last_sync_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareSpinResult {
+    pub note_uri: String,
+    #[serde(default)]
+    pub mastodon_url: Option<String>,
+    #[serde(default)]
+    pub mastodon_warning: Option<String>,
 }

@@ -112,6 +112,11 @@ fn poll_smtc_sync() -> Vec<TrackSnapshot> {
             .ok()
             .map(|s| s.to_string())
             .filter(|s| !s.trim().is_empty());
+        let album_artist = props
+            .AlbumArtist()
+            .ok()
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty());
 
         let timeline = session.GetTimelineProperties().ok();
         let start_ticks = timeline
@@ -140,6 +145,7 @@ fn poll_smtc_sync() -> Vec<TrackSnapshot> {
             track,
             artist,
             album,
+            album_artist,
             duration_sec,
             position_sec,
             artwork_url: None,

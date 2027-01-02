@@ -100,7 +100,8 @@ p {
 }
 
 input[type='url'],
-input[type='password'] {
+input[type='password'],
+textarea {
   width: 100%;
   padding: 8px 10px;
   border-radius: 8px;
@@ -108,6 +109,7 @@ input[type='password'] {
   background: #090c11;
   color: var(--ink);
   font: inherit;
+  resize: vertical;
 }
 
 input:focus-visible,
@@ -179,6 +181,15 @@ summary:focus-visible {
   font-size: 12.5px;
 }
 
+.status-text {
+  color: var(--accent);
+  font-size: 12.5px;
+}
+
+.action-msg {
+  margin-top: 8px;
+}
+
 .banner {
   display: flex;
   align-items: center;
@@ -189,6 +200,83 @@ summary:focus-visible {
   border: 1px solid rgba(245, 158, 11, 0.45);
   background: rgba(245, 158, 11, 0.12);
   font-size: 12px;
+}
+
+.banner.banner-error {
+  border-color: rgba(255, 122, 122, 0.55);
+  background: rgba(255, 122, 122, 0.14);
+}
+
+.banner-actions,
+.form-actions,
+.share-actions,
+.now-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.form-actions .btn-primary {
+  flex: 1;
+}
+
+.private-badge {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 138, 91, 0.45);
+  background: rgba(255, 138, 91, 0.14);
+  color: #ff8a5b;
+}
+
+.share-panel {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mode-fieldset {
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.mode-fieldset legend {
+  padding: 0 4px;
+}
+
+.mode-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.mode-option input {
+  margin-top: 2px;
+  accent-color: var(--accent);
+}
+
+.mode-option strong {
+  display: block;
+  color: var(--ink);
+}
+
+.mode-desc {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
 }
 
 .row-between,

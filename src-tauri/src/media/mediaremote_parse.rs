@@ -7,6 +7,7 @@ struct MediaRemoteRaw {
     title: Option<String>,
     artist: Option<String>,
     album: Option<String>,
+    album_artist: Option<String>,
     duration: Option<f64>,
     elapsed_time_now: Option<f64>,
     elapsed_time: Option<f64>,
@@ -120,6 +121,10 @@ pub fn parse_mediaremote_json(raw_json: &str) -> Option<TrackSnapshot> {
         .album
         .map(|a| a.trim().to_string())
         .filter(|a| !a.is_empty());
+    let album_artist = item
+        .album_artist
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty());
 
     let bundle_id = item
         .parent_application_bundle_identifier
@@ -146,6 +151,7 @@ pub fn parse_mediaremote_json(raw_json: &str) -> Option<TrackSnapshot> {
         track,
         artist,
         album,
+        album_artist,
         duration_sec,
         position_sec,
         artwork_url: None,
@@ -165,6 +171,7 @@ mod tests {
             "title": "Instant Crush",
             "artist": "Daft Punk",
             "album": "Random Access Memories",
+            "albumArtist": "Daft Punk",
             "duration": 337.5,
             "elapsedTimeNow": 42.1,
             "playing": true,
@@ -176,6 +183,7 @@ mod tests {
         assert_eq!(snap.track, "Instant Crush");
         assert_eq!(snap.artist, "Daft Punk");
         assert_eq!(snap.album.as_deref(), Some("Random Access Memories"));
+        assert_eq!(snap.album_artist.as_deref(), Some("Daft Punk"));
         assert_eq!(snap.player_id, "deezer");
         assert_eq!(snap.player_name, "Deezer");
         assert!(snap.playing);

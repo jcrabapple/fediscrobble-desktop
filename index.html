@@ -24,6 +24,7 @@
           <span>Fedi<span class="accent">Scrobble</span></span>
         </div>
         <div class="topbar-actions">
+          <button id="btn-private" type="button" class="btn-ghost btn-sm" aria-pressed="false" hidden>Private</button>
           <button id="btn-pause" type="button" class="btn-ghost btn-sm" hidden>Pause</button>
           <button id="btn-profile" type="button" class="btn-ghost btn-sm" hidden>Profile ↗</button>
         </div>
@@ -43,9 +44,12 @@
             <input id="input-server" type="url" value="https://fediscrobble.app" placeholder="https://fediscrobble.app" />
           </label>
 
-          <button id="btn-browser-signin" type="button" class="btn-primary">
-            Sign in with Fediverse (1-click)
-          </button>
+          <div class="form-actions">
+            <button id="btn-browser-signin" type="button" class="btn-primary">
+              Sign in with Fediverse (1-click)
+            </button>
+            <button id="btn-cancel-reauth" type="button" class="btn-ghost" hidden>Cancel</button>
+          </div>
 
           <details class="manual-box">
             <summary class="muted small">Or sign in with a scrobble token</summary>
@@ -65,12 +69,18 @@
         <section id="connected-view" class="stack" hidden>
           <div id="sync-banner" class="banner" hidden>
             <span id="sync-banner-text"></span>
-            <button id="btn-flush" type="button" class="btn-ghost btn-xs">Sync now</button>
+            <div class="banner-actions">
+              <button id="btn-reauth" type="button" class="btn-ghost btn-xs" hidden>Sign in again</button>
+              <button id="btn-flush" type="button" class="btn-ghost btn-xs">Sync now</button>
+            </div>
           </div>
 
           <section class="card">
             <div class="row-between">
-              <span id="now-status" class="pill-label">Idle</span>
+              <div class="now-badges">
+                <span id="now-status" class="pill-label">Idle</span>
+                <span id="private-badge" class="private-badge" hidden>Private</span>
+              </div>
               <span id="now-player" class="muted small"></span>
             </div>
 
@@ -96,10 +106,46 @@
                 <span id="progress-text" class="muted small"></span>
                 <div class="btn-group">
                   <button id="btn-love" type="button" class="btn-ghost btn-xs">♥ Love</button>
+                  <button id="btn-share" type="button" class="btn-ghost btn-xs" aria-expanded="false" aria-controls="share-panel">Share</button>
                   <button id="btn-skip" type="button" class="btn-ghost btn-xs">Skip</button>
                 </div>
               </div>
             </div>
+
+            <p id="action-error" class="error-text action-msg" role="alert" hidden></p>
+            <p id="action-status" class="status-text action-msg" role="status" hidden></p>
+
+            <form id="share-panel" class="share-panel" hidden>
+              <label class="field">
+                <span>Optional note</span>
+                <textarea id="share-comment" rows="2" maxlength="280" placeholder="Add a short thought about this spin…"></textarea>
+              </label>
+              <label class="player-toggle small">
+                <input id="share-mastodon" type="checkbox" />
+                <span>Also post to Mastodon</span>
+              </label>
+              <fieldset id="share-mastodon-mode-wrap" class="mode-fieldset" hidden>
+                <legend class="small muted">Mastodon cross-post mode</legend>
+                <label class="mode-option">
+                  <input type="radio" name="share-mastodon-mode" value="boost" checked />
+                  <span>
+                    <strong>Boost from FediScrobble</strong>
+                    <span class="mode-desc">Boosts your FediScrobble spin note onto Mastodon (keeps one canonical post).</span>
+                  </span>
+                </label>
+                <label class="mode-option">
+                  <input type="radio" name="share-mastodon-mode" value="native" />
+                  <span>
+                    <strong>Native Mastodon post</strong>
+                    <span class="mode-desc">Creates a separate native Mastodon status with cover art.</span>
+                  </span>
+                </label>
+              </fieldset>
+              <div class="share-actions">
+                <button id="btn-share-submit" type="submit" class="btn-primary btn-xs">Post spin</button>
+                <button id="btn-share-cancel" type="button" class="btn-ghost btn-xs">Cancel</button>
+              </div>
+            </form>
           </section>
 
           <section class="card">

@@ -14,8 +14,8 @@ fn extract_string(map: &HashMap<String, OwnedValue>, key: &str) -> Option<String
     None
 }
 
-fn extract_artists(map: &HashMap<String, OwnedValue>) -> Option<String> {
-    let val = map.get("xesam:artist")?;
+fn extract_string_list(map: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+    let val = map.get(key)?;
     if let Ok(list) = Vec::<String>::try_from(val.clone()) {
         let joined = list
             .into_iter()
@@ -27,7 +27,7 @@ fn extract_artists(map: &HashMap<String, OwnedValue>) -> Option<String> {
             return Some(joined);
         }
     }
-    extract_string(map, "xesam:artist")
+    extract_string(map, key)
 }
 
 fn extract_duration_sec(map: &HashMap<String, OwnedValue>) -> Option<f64> {
@@ -111,10 +111,11 @@ pub async fn poll_mpris() -> Vec<TrackSnapshot> {
         let Some(track) = extract_string(&metadata, "xesam:title") else {
             continue;
         };
-        let Some(artist) = extract_artists(&metadata) else {
+        let Some(artist) = extract_string_list(&metadata, "xesam:artist") else {
             continue;
         };
         let album = extract_string(&metadata, "xesam:album");
+        let album_artist = extract_string_list(&metadata, "xesam:albumArtist");
         let duration_sec = extract_duration_sec(&metadata);
         let artwork_url = extract_string(&metadata, "mpris:artUrl")
             .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
@@ -148,6 +149,7 @@ pub async fn poll_mpris() -> Vec<TrackSnapshot> {
             track,
             artist,
             album,
+            album_artist,
             duration_sec,
             position_sec,
             artwork_url,

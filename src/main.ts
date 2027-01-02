@@ -7,6 +7,7 @@ interface ActiveSession {
   track: string;
   artist: string;
   album: string | null;
+  albumArtist?: string | null;
   durationSec: number | null;
   artworkUrl: string | null;
   playerId: string;
@@ -39,12 +40,20 @@ interface AppStateSnapshot {
   serverUrl: string;
   username: string;
   paused: boolean;
+  privateMode: boolean;
+  authExpired: boolean;
   platform: string;
   activeSession: ActiveSession | null;
   detectedPlayers: DetectedPlayer[];
   queueCount: number;
   recentScrobbles: RecentScrobble[];
   lastSyncError: string | null;
+}
+
+interface ShareSpinResult {
+  noteUri: string;
+  mastodonUrl: string | null;
+  mastodonWarning: string | null;
 }
 
 function el<T extends HTMLElement>(id: string): T {
@@ -62,22 +71,65 @@ function formatAgo(unixSec: number): string {
 }
 
 let state: AppStateSnapshot | null = null;
+let showingReauth = false;
+
+function clearActionFeedback(): void {
+  const errEl = el<HTMLElement>('action-error');
+  const statusEl = el<HTMLElement>('action-status');
+  errEl.hidden = true;
+  errEl.textContent = '';
+  statusEl.hidden = true;
+  statusEl.textContent = '';
+}
+
+function showActionError(message: string): void {
+  const errEl = el<HTMLElement>('action-error');
+  const statusEl = el<HTMLElement>('action-status');
+  statusEl.hidden = true;
+  statusEl.textContent = '';
+  errEl.textContent = message;
+  errEl.hidden = false;
+}
+
+function showActionStatus(message: string): void {
+  const errEl = el<HTMLElement>('action-error');
+  const statusEl = el<HTMLElement>('action-status');
+  errEl.hidden = true;
+  errEl.textContent = '';
+  statusEl.textContent = message;
+  statusEl.hidden = false;
+}
+
+function setSharePanelOpen(open: boolean): void {
+  const panel = el<HTMLFormElement>('share-panel');
+  const btn = el<HTMLButtonElement>('btn-share');
+  panel.hidden = !open;
+  btn.setAttribute('aria-expanded', String(open));
+}
 
 function render(next: AppStateSnapshot): void {
   state = next;
+  const showSetup = !next.connected || showingReauth;
 
-  el<HTMLElement>('setup-view').hidden = next.connected;
-  el<HTMLElement>('connected-view').hidden = !next.connected;
-  el<HTMLButtonElement>('btn-pause').hidden = !next.connected;
-  el<HTMLButtonElement>('btn-profile').hidden = !next.connected;
+  el<HTMLElement>('setup-view').hidden = !showSetup;
+  el<HTMLElement>('connected-view').hidden = showSetup;
+  el<HTMLButtonElement>('btn-private').hidden = !next.connected || showingReauth;
+  el<HTMLButtonElement>('btn-pause').hidden = !next.connected || showingReauth;
+  el<HTMLButtonElement>('btn-profile').hidden = !next.connected || showingReauth;
+  el<HTMLButtonElement>('btn-cancel-reauth').hidden = !(next.connected && showingReauth);
 
-  if (!next.connected) {
+  if (showSetup) {
     const serverInput = el<HTMLInputElement>('input-server');
-    if (!serverInput.value && next.serverUrl) {
+    if ((!serverInput.value || showingReauth) && next.serverUrl) {
       serverInput.value = next.serverUrl;
     }
     return;
   }
+
+  const privateBtn = el<HTMLButtonElement>('btn-private');
+  privateBtn.setAttribute('aria-pressed', String(next.privateMode));
+  privateBtn.textContent = next.privateMode ? 'Private: On' : 'Private';
+  el<HTMLElement>('private-badge').hidden = !next.privateMode;
 
   const pauseBtn = el<HTMLButtonElement>('btn-pause');
   pauseBtn.textContent = next.paused ? 'Resume' : 'Pause';
@@ -88,14 +140,30 @@ function render(next: AppStateSnapshot): void {
   el<HTMLElement>('server-label').textContent = next.serverUrl.replace(/^https?:\/\//, '');
 
   const banner = el<HTMLElement>('sync-banner');
-  if (next.queueCount > 0 || next.lastSyncError) {
+  const reauthBtn = el<HTMLButtonElement>('btn-reauth');
+  const flushBtn = el<HTMLButtonElement>('btn-flush');
+
+  if (next.authExpired) {
     banner.hidden = false;
+    banner.classList.add('banner-error');
+    el<HTMLElement>('sync-banner-text').textContent =
+      next.queueCount > 0
+        ? `Session expired (${next.queueCount} queued scrobble${next.queueCount === 1 ? '' : 's'} preserved).`
+        : 'Session expired or token revoked. Sign in again to continue scrobbling.';
+    reauthBtn.hidden = false;
+    flushBtn.hidden = true;
+  } else if (next.queueCount > 0 || next.lastSyncError) {
+    banner.hidden = false;
+    banner.classList.remove('banner-error');
     el<HTMLElement>('sync-banner-text').textContent =
       next.queueCount > 0
         ? `${next.queueCount} queued scrobble${next.queueCount === 1 ? '' : 's'} waiting to sync`
         : next.lastSyncError || '';
+    reauthBtn.hidden = true;
+    flushBtn.hidden = false;
   } else {
     banner.hidden = true;
+    banner.classList.remove('banner-error');
   }
 
   const session = next.activeSession;
@@ -159,6 +227,7 @@ function render(next: AppStateSnapshot): void {
     nowBody.hidden = true;
     nowEmpty.hidden = false;
     progressWrap.hidden = true;
+    setSharePanelOpen(false);
   }
 
   const playersList = el<HTMLUListElement>('players-list');
@@ -178,7 +247,9 @@ function render(next: AppStateSnapshot): void {
       void invoke<AppStateSnapshot>('toggle_player', {
         playerId: player.id,
         enabled: cb.checked,
-      }).then(render);
+      })
+        .then(render)
+        .catch((err) => showActionError(String(err)));
     });
     const name = document.createElement('span');
     name.textContent = player.name;
@@ -233,6 +304,8 @@ async function init(): Promise<void> {
       try {
         const next = await invoke<AppStateSnapshot>('sign_in_with_browser', { serverUrl });
         statusEl.hidden = true;
+        showingReauth = false;
+        clearActionFeedback();
         render(next);
       } catch (err) {
         statusEl.hidden = true;
@@ -256,6 +329,8 @@ async function init(): Promise<void> {
       try {
         const next = await invoke<AppStateSnapshot>('sign_in_with_token', { serverUrl, token });
         el<HTMLInputElement>('input-token').value = '';
+        showingReauth = false;
+        clearActionFeedback();
         render(next);
       } catch (err) {
         errorEl.hidden = false;
@@ -266,31 +341,126 @@ async function init(): Promise<void> {
     })();
   });
 
+  el<HTMLButtonElement>('btn-reauth').addEventListener('click', () => {
+    if (!state) return;
+    showingReauth = true;
+    el<HTMLElement>('setup-error').hidden = true;
+    render(state);
+  });
+
+  el<HTMLButtonElement>('btn-cancel-reauth').addEventListener('click', () => {
+    if (!state) return;
+    showingReauth = false;
+    el<HTMLElement>('setup-error').hidden = true;
+    render(state);
+  });
+
+  el<HTMLButtonElement>('btn-private').addEventListener('click', () => {
+    if (!state) return;
+    clearActionFeedback();
+    void invoke<AppStateSnapshot>('set_private_mode', { privateMode: !state.privateMode })
+      .then(render)
+      .catch((err) => showActionError(String(err)));
+  });
+
   el<HTMLButtonElement>('btn-pause').addEventListener('click', () => {
     if (!state) return;
-    void invoke<AppStateSnapshot>('set_paused', { paused: !state.paused }).then(render);
+    void invoke<AppStateSnapshot>('set_paused', { paused: !state.paused })
+      .then(render)
+      .catch((err) => showActionError(String(err)));
   });
 
   el<HTMLButtonElement>('btn-profile').addEventListener('click', () => {
     if (!state) return;
     const url = `${state.serverUrl.replace(/\/+$/, '')}/users/${encodeURIComponent(state.username)}`;
-    void invoke('open_external_url', { url });
+    void invoke('open_external_url', { url }).catch((err) => showActionError(String(err)));
   });
 
   el<HTMLButtonElement>('btn-love').addEventListener('click', () => {
-    void invoke<AppStateSnapshot>('love_current').then(render);
+    const btn = el<HTMLButtonElement>('btn-love');
+    btn.disabled = true;
+    clearActionFeedback();
+    void invoke<AppStateSnapshot>('love_current')
+      .then(render)
+      .catch((err) => showActionError(String(err)))
+      .finally(() => {
+        btn.disabled = false;
+      });
+  });
+
+  el<HTMLButtonElement>('btn-share').addEventListener('click', () => {
+    const panel = el<HTMLFormElement>('share-panel');
+    clearActionFeedback();
+    setSharePanelOpen(panel.hidden);
+  });
+
+  el<HTMLButtonElement>('btn-share-cancel').addEventListener('click', () => {
+    setSharePanelOpen(false);
+  });
+
+  el<HTMLInputElement>('share-mastodon').addEventListener('change', (e) => {
+    const checked = (e.currentTarget as HTMLInputElement).checked;
+    el<HTMLElement>('share-mastodon-mode-wrap').hidden = !checked;
+  });
+
+  el<HTMLFormElement>('share-panel').addEventListener('submit', (e) => {
+    e.preventDefault();
+    void (async () => {
+      const submitBtn = el<HTMLButtonElement>('btn-share-submit');
+      const comment = el<HTMLTextAreaElement>('share-comment').value.trim();
+      const postToMastodon = el<HTMLInputElement>('share-mastodon').checked;
+      const checkedMode = document.querySelector<HTMLInputElement>(
+        'input[name="share-mastodon-mode"]:checked',
+      );
+      const mastodonMode = checkedMode?.value === 'native' ? 'native' : 'boost';
+
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Posting…';
+      clearActionFeedback();
+      try {
+        const res = await invoke<ShareSpinResult>('share_current_spin', {
+          comment: comment || null,
+          postToMastodon,
+          mastodonMode,
+        });
+        el<HTMLTextAreaElement>('share-comment').value = '';
+        setSharePanelOpen(false);
+        if (res.mastodonWarning) {
+          showActionStatus(`Shared on FediScrobble. Mastodon note: ${res.mastodonWarning}`);
+        } else if (res.mastodonUrl) {
+          showActionStatus('Shared on FediScrobble and Mastodon.');
+        } else {
+          showActionStatus('Shared spin to FediScrobble.');
+        }
+      } catch (err) {
+        showActionError(String(err));
+      } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Post spin';
+      }
+    })();
   });
 
   el<HTMLButtonElement>('btn-skip').addEventListener('click', () => {
-    void invoke<AppStateSnapshot>('skip_current').then(render);
+    clearActionFeedback();
+    void invoke<AppStateSnapshot>('skip_current')
+      .then(render)
+      .catch((err) => showActionError(String(err)));
   });
 
   el<HTMLButtonElement>('btn-flush').addEventListener('click', () => {
-    void invoke<AppStateSnapshot>('flush_queue').then(render);
+    clearActionFeedback();
+    void invoke<AppStateSnapshot>('flush_queue')
+      .then(render)
+      .catch((err) => showActionError(String(err)));
   });
 
   el<HTMLButtonElement>('btn-disconnect').addEventListener('click', () => {
-    void invoke<AppStateSnapshot>('disconnect').then(render);
+    clearActionFeedback();
+    showingReauth = false;
+    void invoke<AppStateSnapshot>('disconnect')
+      .then(render)
+      .catch((err) => showActionError(String(err)));
   });
 }
 
